@@ -13,6 +13,7 @@ from lexoplay.ocr_model import Line, OcrResult, Word
 from lexoplay.pipeline import Pipeline, Target
 from lexoplay.recall import RecallIndex
 from lexoplay.store import Store, StudyWord
+from lexoplay.rarity import rank
 from lexoplay.study import MIN_SHOW_S, PASSES_TO_KNOWN, SEEN_TO_TEST, Hint, Shown, StudyBook
 from lexoplay.translate import (
     TranslateRequest,
@@ -64,15 +65,44 @@ def test_plan_finds_learning_items_and_saved_words_and_tells_model_what_is_known
         ("listen", "saved", "слушать"),
     ]
     assert set(p.known) == {"no way to", "persuade", "right now", "listen"}
-    assert p.room == 2  # двое уже учатся: модели места на два новых
+    assert p.room == study.MAX_HINTS - 2  # двое уже учатся: модели остальное место
+    assert p.explain == ()  # без личного порога слова по частоте не отбираем
+
+
+def test_words_rarer_than_personal_threshold_must_be_explained():
+    words = "She grudgingly conceded that the rumor was plausible. I doubt Mira kept dodging the question.".split()
+    assert study.unknown_words(words, 3500) == ["grudgingly", "conceded", "rumor", "plausible", "dodging"]
+    assert "doubt" not in study.unknown_words(words, 1500)  # чаще порога: знакомо
+    assert "doubt" in study.unknown_words(words, 1200)
+    assert "Mira" not in study.unknown_words(words, 100)  # имя не слово
+    # выученное и то, что уже подсказано, не спрашиваем; при нехватке места остаются самые редкие, по порядку реплики
+    book = StudyBook([StudyWord("plausible", "known", 1, 2, "правдоподобный")])
+    assert study.unknown_words(words, 3500, state=book.get, taken={1}) == ["conceded", "rumor", "dodging"]
+    assert study.unknown_words(words, 3500, limit=2) == ["grudgingly", "conceded"]
+    p = study.plan(words, state=book.get, rank_from=3500)
+    assert p.explain == ("grudgingly", "conceded", "rumor", "dodging") and p.room == study.MAX_FROM_MODEL
+
+
+def test_personal_threshold_follows_the_player():
+    start = study.level_rank("b1")
+    assert study.level_rank("a2") < start < study.level_rank("b2") and study.level_rank("zz") == start
+    down = study.moved_rank(start, "doubt", knew=False)  # не понял слово чаще порога: порог ниже
+    assert rank("doubt") < down < start
+    up = study.moved_rank(start, "plausible", knew=True)  # знаю слово реже порога: порог выше, но осторожнее
+    assert start < up < rank("plausible") and up - start < (rank("plausible") - start) * 0.5
+    assert study.moved_rank(start, "plausible", knew=False) == start  # и так реже порога: подсказка была бы
+    assert study.moved_rank(start, "doubt", knew=True) == start
+    assert study.moved_rank(start, "talk her out of it", knew=True) == start  # выражения порог не двигают
+    assert study.moved_rank(start, "zzzqqq", knew=False) == start
+    assert study.moved_rank(start, "the", knew=False) == start  # самое простое слово: навёл случайно
 
 
 def test_merge_keeps_learning_first_and_caps_total():
-    have = [Hint((1,), "a", "a", "test", "x"), Hint((5,), "s", "s", "saved", "y")]
-    new = [Hint((i,), f"m{i}", f"m{i}", "new", "z", True) for i in (2, 3, 4)]
+    have = [Hint((1,), "a", "a", "test", "x"), Hint((9,), "s", "s", "saved", "y")]
+    new = [Hint((i,), f"m{i}", f"m{i}", "new", "z", True) for i in range(2, 2 + study.MAX_HINTS - 1)]
     got = study.merge(have, new)
     assert len(got) == study.MAX_HINTS and "s" not in [h.key for h in got]  # сохранённое уступает подсказкам
-    assert [h.words for h in got] == [(1,), (2,), (3,), (4,)]
+    assert [h.words for h in got] == [(i,) for i in range(1, study.MAX_HINTS + 1)]
 
 
 # ---------------------------------------------------------------- путь места
@@ -113,7 +143,32 @@ def test_forgotten_mark_comes_back_and_is_reported_peek_gives_no_credit():
     sh.revealed.add("persuade")
     _c, _n, _counted, forgotten = book.commit(sh, shown_s=0.2, now=2.0)  # навёл: считается и на быстрой реплике
     w = book.get("persuade")
-    assert (w.state, w.seen) == ("new", SEEN_TO_TEST - study.BACK_SEEN) and [h.key for h in forgotten] == ["persuade"]
+    # первый раз не вспомнить нормально: значение покажется ещё раз, в карточки рано
+    assert (w.state, w.seen, w.fails) == ("new", SEEN_TO_TEST - study.BACK_SEEN, 1) and not forgotten
+    book.commit(_shown("three", [Hint((0,), "persuade", "persuade", "new", "убедить")]), shown_s=3, now=3.0)
+    assert book.get("persuade").state == "test"  # показали, теперь снова «?»
+    sh = _shown("four", [Hint((0,), "persuade", "persuade", "test", "убедить")])
+    sh.revealed.add("persuade")
+    forgotten = book.commit(sh, shown_s=3, now=4.0)[3]
+    assert book.get("persuade").fails == study.FAILS_TO_CARD and [h.key for h in forgotten] == ["persuade"]
+
+
+def test_know_mark_ends_hints_and_asked_word_starts_learning():
+    book = StudyBook([StudyWord("plausible", "new", 0, 0, "правдоподобный")])
+    w = book.mark_known("plausible", "", now=5.0)
+    assert (w.state, w.meaning) == ("known", "правдоподобный") and book.known_count() == 1
+    assert book.mark_known("in the mood", "в настроении", now=6.0).state == "known"  # и то, чего в учёбе ещё не было
+    # отмеченное на этой реплике её конец не трогает; слово, значение которого ещё в пути, тоже
+    sh = _shown("one", [
+        Hint((0,), "plausible", "plausible", "new", "правдоподобный", True),
+        Hint((1,), "rumor", "rumor", "new", study.PENDING, True),
+        Hint((2,), "doubt", "doubt", "new", "сомневаться", True),
+    ])  # fmt: skip
+    sh.marked.add("plausible")
+    changed = book.commit(sh, shown_s=3, now=7.0)[0]
+    assert [c.key for c in changed] == ["doubt"] and book.get("plausible").state == "known" and book.get("rumor") is None
+    assert book.get("doubt").state == "test"  # навёл на слово сам: в следующий раз вспоминай
+    assert [h.key for h, _r in study.outcomes(sh, True)] == ["plausible", "doubt"]
 
 
 def test_quick_or_repeated_line_is_not_counted_saved_words_are_not_tracked():
@@ -205,6 +260,10 @@ def test_hints_request_is_fast_and_streams_parts_one_by_one():
     assert got[0] == [("the way things are right now", "при нынешнем положении дел")]  # первое место сразу
     assert got[-1] == items == [("the way things are right now", "при нынешнем положении дел"), ("no way to", "никак не")]
     assert usage == (300, 30)
+    # слова реже личного порога игрока модель объясняет обязательно: реплику надо понять по одним подсказкам
+    asyncio.run(tr.hints(LINE, level="B1", room=5, explain=("persuade", 'he"ed')))
+    assert calls["messages"][0]["content"].endswith("<study level=\"B1\" max=\"5\" explain=\"persuade; he'ed\"></study>")
+    assert "cover every one of them first" in calls["system"] and "from your hints alone" in calls["system"]
 
 
 # ---------------------------------------------------------------- пайплайн
@@ -272,6 +331,8 @@ def test_store_keeps_items_hints_and_days(tmp_path):
     s.study_put([StudyWord("persuade", "test", 4, 0, "убедить", 1.0), StudyWord("no way to", "known", 4, 2, "никак", 2.0)])
     s.study_put([StudyWord("persuade", "known", 4, 2, "убедить", 3.0)])
     assert {w.key: w.state for w in s.study_words()} == {"persuade": "known", "no way to": "known"}
+    s.study_put([StudyWord("doubt", "new", 0, 0, "сомневаться", 4.0, fails=1)])
+    assert {w.key: w.fails for w in s.study_words()} == {"persuade": 0, "no way to": 0, "doubt": 1}
     assert s.study_hints_get("g.exe", "ru", "line") is None
     s.study_hints_set("g.exe", "ru", "line", [("the way things are", "при нынешнем положении")])
     s.study_hints_set("g.exe", "ru", "quiet", [])
@@ -297,6 +358,22 @@ def test_old_study_days_table_gets_cards_column(tmp_path):
     db.commit()
     db.close()
     assert Store(path).study_days("2026-10-01") == {"2026-10-25": (5, 1, 0, 0)}
+
+
+def test_old_study_words_table_gets_fails_column(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite"
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE study_words (key TEXT PRIMARY KEY, state TEXT NOT NULL DEFAULT 'new', seen INTEGER NOT NULL "
+               "DEFAULT 0, passes INTEGER NOT NULL DEFAULT 0, meaning TEXT NOT NULL DEFAULT '', updated_at REAL NOT NULL DEFAULT 0)")  # fmt: skip
+    db.execute("INSERT INTO study_words VALUES ('persuade', 'test', 4, 1, 'убедить', 7.0)")
+    db.commit()
+    db.close()
+    s = Store(path)
+    assert s.study_words() == [StudyWord("persuade", "test", 4, 1, "убедить", 7.0, 0)]
+    s.study_put([StudyWord("persuade", "new", 0, 0, "убедить", 8.0, 2)])
+    assert Store(path).study_words()[0].fails == 2
 
 
 # ---------------------------------------------------------------- оверлей

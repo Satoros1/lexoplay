@@ -1032,9 +1032,10 @@ def _dialog_frame(lines: list[str]):  # type: ignore[no-untyped-def]
 
 
 def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
-    """Учёба: F2 прячет перевод, над окном диалога подсказки к трудным местам (от модели и свои под «?»);
-    Alt показывает перевод, наведение на подчёркнутое место открывает «?»; после реплики места и день учёбы
-    записаны, забытое ушло в слова; клавиша учёбы выключает."""
+    """Учёба: F2 прячет перевод, у трудных мест значения (от модели и свои под «?»); Alt показывает перевод,
+    наведение на подчёркнутое место открывает «?», на слово без подсказки спрашивает его значение, курсор на
+    значении отмечает «знаю»; после реплики места и день учёбы записаны, забытое не в первый раз ушло в слова;
+    клавиша учёбы выключает."""
 
     def run() -> tuple[str, object]:
         import tempfile
@@ -1078,6 +1079,9 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
                 import asyncio
 
                 hint_calls.append(kw)
+                if kw.get("room") == 1 and kw.get("explain"):  # навёл на слово без подсказки: только оно
+                    await asyncio.sleep(0.05)
+                    return [(kw["explain"][0], "очевидно")], (100, 10)
                 items = [("tampered with the evidence", "подделал улики"), ("culprit", "преступник")]
                 await asyncio.sleep(0.1)
                 kw["on_items"](items[:1])
@@ -1094,7 +1098,7 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
 
         store = Store(Path(tmp) / "local.db")
         game = store.save_game(Game("studytest.exe", "Study Test", region=Rect(0.05, 0.71, 0.9, 0.26)))
-        store.study_put([StudyWord("culprit", "test", 4, 0, "преступник", 1.0)])  # уже под «?»
+        store.study_put([StudyWord("culprit", "test", 4, 0, "преступник", 1.0, 1)])  # уже под «?», раз открывал
         settings = Settings()
         settings.study_mode = True
         bg = BackgroundLoop("selftest-study")
@@ -1128,7 +1132,9 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
             info["hints"] = [(h.kind, h.text, h.value()) for h in app.overlay.hints]
             info["underlined"] = [len(h.words) for h in app.overlay.hints]
             info["known_sent"] = list(hint_calls[0].get("known", ())) if hint_calls else None
+            info["explain"] = list(hint_calls[0].get("explain", ())) if hint_calls else None
             info["hint_calls"] = len(hint_calls)
+            info["inline"] = app.overlay.inline  # значения у слов: в кадре между строк место есть
             pill = app.overlay.strip_rect()
             d0 = app.display
             for _ in range(5):
@@ -1153,6 +1159,31 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
                 cursor["pos"] = (int(d.x + (r.x + r.w / 2) * d.w), int(d.y + (r.y + r.h / 2) * d.h))
             info["mark_open"] = pump(lambda: any(h.kind == "test" and h.value() != "?" for h in app.overlay.hints), 3)
             app.overlay.grab().save(str(out_dir / "study-overlay-mark.png"))
+            # курсор на слове без подсказки: «не понял», его значение спрашивают отдельно
+            sh = app._study
+            wi = next((k for k, w in enumerate(sh.words) if w.lower().startswith("obviously")), None) if sh else None
+            if sh is not None and wi is not None:
+                r = sh.rects[wi]
+                cursor["pos"] = (int(d.x + (r.x + r.w / 2) * d.w), int(d.y + (r.y + r.h / 2) * d.h))
+            info["asked"] = pump(lambda: any(h.text == "obviously" and h.value() == "очевидно" for h in app.overlay.hints), 4)
+            info["ask_call"] = (hint_calls[-1].get("room"), list(hint_calls[-1].get("explain", ())))
+            info["rank"] = app.settings.study_rank  # слово чаще порога: порог опустился
+            # курсор держат на значении: «знаю», подсказки к месту больше нет
+            ov = app.overlay
+            ki = next((k for k, h in enumerate(ov.hints) if h.text == "tampered with the evidence"), None)
+            got = ov._inline()
+            rect = None
+            if ki is not None and got is not None:
+                rect = next((lb.rect for lb in got[1] if lb.index == ki), None)
+            elif ki is not None:
+                row = ov._strip_geometry(ov._shown())[5]
+                rect = next((c.rect for c in row.chips if c.index == ki), None) if row is not None else None
+            if rect is not None:
+                c = rect.center()
+                cursor["pos"] = (int(d.x + c.x() / ov.width() * d.w), int(d.y + c.y() / ov.height() * d.h))
+            pump(lambda: ov._hold is not None and ov._hold[1] > 0.3, 3)
+            ov.grab().save(str(out_dir / "study-overlay-know.png"))
+            info["know"] = pump(lambda: all(h.text != "tampered with the evidence" for h in ov.hints), 4)
             cursor["pos"] = (0, 0)
             pump(lambda: False, 1.2)  # реплику читают: дольше MIN_SHOW_S
             app._hide_strip()  # реплика сменилась
@@ -1165,7 +1196,8 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
             from lexoplay.dedupe import normalize_text
 
             utt = app.current.utterance.text if app.current and app.current.utterance else ""
-            info["hints_cached"] = store.study_hints_get(game.exe, "ru", normalize_text(utt)) is not None
+            info["hints_cached"] = store.study_hints_get(game.exe, "ru", app._hints_norm(utt)) is not None
+            info["old_key"] = store.study_hints_get(game.exe, "ru", normalize_text(utt)) is None  # до 0.6.66: не берём
             # клавиша учёбы: выключили, следующий перевод обычный
             app.toggle_study()
             info["off"] = not app.settings.study_mode
@@ -1185,12 +1217,19 @@ def _study_flow(out_dir: Path) -> Callable[[], tuple[str, object]]:
             and info.get("hints") == [("test", "culprit", "?"), ("new", "tampered with the evidence", "подделал улики")]
             and all(info.get("underlined") or [0])
             and "culprit" in (info.get("known_sent") or [])
+            and info.get("explain") == ["tampered"]  # реже личного порога: модель объяснит обязательно
+            and info.get("asked")
+            and info.get("ask_call") == (1, ["obviously"])
+            and 0 < int(info.get("rank") or 0) < 3500  # type: ignore[call-overload]
+            and info.get("know")
+            and info.get("old_key")
             and info.get("alt_open")
             and info.get("full")
             and info.get("alt_closed")
             and info.get("mark_open")
-            and words.get("culprit", ("",))[0] == "new"  # открыл «?»: значение снова видно пару встреч
-            and words.get("tampered with the evidence", ("", 0))[:2] == ("new", 1)
+            and words.get("culprit", ("",))[0] == "new"  # открыл «?»: значение снова видно
+            and words.get("tampered with the evidence", ("",))[0] == "known"  # отметил «знаю»
+            and words.get("obviously", ("", 0))[:2] == ("test", 1)  # спросил сам: в следующий раз вспоминай
             and info.get("day") == (1, 1, 0, 1)
             and info.get("cards") == [("culprit", "преступник")]  # забытое ушло в слова
             and info.get("hints_cached")  # второй раз эту реплику модель не спросят

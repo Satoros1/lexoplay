@@ -86,12 +86,17 @@ from lexoplay.study import (
     Shown,
     StudyBook,
     StudyPlan,
+    item_key,
+    level_rank,
+    locate,
     merge,
     model_hints,
+    moved_rank,
     outcomes,
     underline_rects,
 )
 from lexoplay.study import plan as study_plan
+from lexoplay.words import clean as clean_token
 from lexoplay.rarity import freq as word_freq
 from lexoplay.textproc import Paragraph, Utterance, page_text, paragraphs, strip_speaker, to_utterance
 from lexoplay.translate import (
@@ -157,6 +162,12 @@ FREEZE_GRACE_FULL_S = 3.5  # полноэкранной: она ещё меня�
 PAGE_REGION_H = 0.45  # выделили больше стольких по высоте и ширине 0.5: похоже на текст на весь экран (NVL)
 PEEK_MS = 50  # как часто смотреть, не держат ли клавишу «показать» (Alt: оригинал страницы, перевод в учёбе)
 STUDY_HOVER_S = 0.2  # учёба: курсор задержался на подсказке или плашке столько, значит навёл, а не пронёс мимо
+STUDY_ASK_S = 0.45  # учёба: курсор на слове без подсказки столько: «не понял», спросить его значение (запрос платный)
+STUDY_KNOW_S = 1.3  # учёба: курсор на видимом значении столько: «знаю», подсказка к этому месту больше не нужна
+STUDY_ASKS = 4  # слов без подсказки за реплику, не больше: дальше проще открыть перевод
+STUDY_PENDING = "…"  # значение слова, на которое навёл, ещё в пути
+STUDY_TIPS = 3  # сколько запусков подсказывать про «знаю» и «не понял»
+STUDY_HINTS_VER = " #2"  # сохранённые подсказки реплик до 0.6.66 были не больше трёх: спросим заново
 STUDY_MOVED_PX = 12  # курсор сдвинулся с места, где был при появлении реплики (стоящий курсор не «навёл»)
 STUDY_CLOSE_S = 0.25  # учёба: курсор ушёл с плашки, перевод прячется через столько (без мигания на краю)
 STUDY_PEEK_S = 0.4  # перевод был виден дольше: подглядывал (случайно пронёс курсор не считается)
@@ -336,6 +347,7 @@ class App(QObject):
             self.study = StudyBook()
         self._study: Shown | None = None
         self._study_keys: list[str] = []  # ключи подсказок в том порядке, в каком они на оверлее
+        self._study_tipped = False  # подсказка про «знаю» и «не понял» в этом запуске уже была
         self._study_open_since = 0.0
         self._study_close_at = 0.0
         self._study_cursor0: tuple[int, int] | None = None  # где был курсор, когда показали реплику
@@ -2319,6 +2331,21 @@ class App(QObject):
     def _study_level_name(self) -> str:
         return STUDY_LEVEL_NAMES.get(self.settings.study_level, "B1")
 
+    def _study_rank(self) -> int:
+        """Личный порог: слова реже этого места в списке частоты считаем незнакомыми (study.unknown_words)."""
+        return self.settings.study_rank or level_rank(self.settings.study_level)
+
+    def _study_rank_move(self, word: str, *, knew: bool) -> None:
+        new = moved_rank(self._study_rank(), word, knew=knew)
+        if new != self._study_rank():
+            log.info("учёба: порог %d -> %d (%s: %s)", self._study_rank(), new, "знаю" if knew else "не понял", word)
+            self.settings.study_rank = new
+            self.settings.save()
+
+    @staticmethod
+    def _hints_norm(text: str) -> str:
+        return normalize_text(text) + STUDY_HINTS_VER
+
     def _study_picker(self, game: Game) -> Callable[[OcrResult], StudyPlan]:
         """Свои подсказки к реплике (в фоновом потоке): всё нужное собрано заранее, здесь."""
         try:
@@ -2328,9 +2355,12 @@ class App(QObject):
             saved = None
         book = self.study
         learning = book.index()
+        rank_from = self._study_rank()
 
         def make(ocr: OcrResult) -> StudyPlan:
-            return study_plan([w.text for w in ocr.words], learning=learning, state=book.get, saved=saved)
+            return study_plan(
+                [w.text for w in ocr.words], learning=learning, state=book.get, saved=saved, rank_from=rank_from
+            )
 
         return make
 
@@ -2365,7 +2395,7 @@ class App(QObject):
     def _study_prefetch(self, exe: str, title: str, text: str, plan: StudyPlan) -> EarlyHints | None:
         """Из потока пайплайна (внутри его цикла asyncio): запрос подсказок модели уходит сразу после OCR."""
         try:
-            if self.store.study_hints_get(exe, self.settings.target_lang, normalize_text(text)) is not None:
+            if self.store.study_hints_get(exe, self.settings.target_lang, self._hints_norm(text)) is not None:
                 return None  # с прошлого раза: главный поток возьмёт их сам
             tr = self._gloss_translator()
             if tr is None:
@@ -2386,6 +2416,7 @@ class App(QObject):
             level=self._study_level_name(),
             room=plan.room,
             known=tuple(dict.fromkeys([*plan.known, *(h.text for h in plan.hints)])),
+            explain=plan.explain,
             source_lang=self.settings.source_lang,
             target_lang=self.settings.target_lang,
             on_items=items,
@@ -2413,7 +2444,7 @@ class App(QObject):
         sh = Shown(
             exe, text, tuple(w.text for w in ocr.words), tuple(w.rect for w in ocr.words), time.monotonic(),
             hints=list(plan.hints), room=plan.room, known=plan.known, base=list(plan.hints),
-            title=title, session_id=session_id,
+            title=title, session_id=session_id, explain=plan.explain,
         )  # fmt: skip
         self._study = sh
         self._study_close_at = 0.0
@@ -2430,7 +2461,7 @@ class App(QObject):
         if sh.asked or sh.pending:
             return
         try:
-            stored = self.store.study_hints_get(sh.exe, self.settings.target_lang, normalize_text(sh.text))
+            stored = self.store.study_hints_get(sh.exe, self.settings.target_lang, self._hints_norm(sh.text))
         except Exception:
             log.exception("учёба: сохранённые подсказки недоступны")
             stored = None
@@ -2453,6 +2484,7 @@ class App(QObject):
             level=self._study_level_name(),
             room=sh.room,
             known=tuple(dict.fromkeys([*sh.known, *(h.text for h in sh.base)])),
+            explain=sh.explain,
             source_lang=self.settings.source_lang,
             target_lang=self.settings.target_lang,
             on_items=items,
@@ -2464,20 +2496,31 @@ class App(QObject):
         """Подсказки модели к реплике (часть или все): к словам на экране, свои учимые первыми."""
         if sh.asked:
             return
-        new = model_hints(sh.words, items, state=self.study.get, have=sh.base, room=sh.room)
-        sh.hints = merge(sh.base, new)
+        base = [h for h in sh.base if h.key not in sh.marked]
+        new = [h for h in model_hints(sh.words, items, state=self.study.get, have=base, room=sh.room) if h.key not in sh.marked]
+        sh.model = new
+        self._study_merge(sh)
         if final:
             sh.asked, sh.pending = True, False
         if save:
             try:
-                self.store.study_hints_set(sh.exe, self.settings.target_lang, normalize_text(sh.text), list(items))
+                self.store.study_hints_set(sh.exe, self.settings.target_lang, self._hints_norm(sh.text), list(items))
             except Exception:
                 log.exception("учёба: подсказки не записались")
         if sh is self._study:
             self._study_show()
 
+    def _study_merge(self, sh: Shown) -> None:
+        """Подсказки реплики вместе: свои, от модели и слова, на которые игрок навёл сам (они сверх предела:
+        он сам спросил). Слово, которое уже покрыто подсказкой, второй раз не подсказываем."""
+        hints = merge([h for h in sh.base if h.key not in sh.marked], [h for h in sh.model if h.key not in sh.marked])
+        taken = {i for h in hints for i in h.words}
+        keys = {h.key for h in hints}
+        extra = [h for h in sh.extra if h.key not in keys and not taken.intersection(h.words)]
+        sh.hints = sorted(hints + extra, key=lambda h: h.words[:1] or (10_000,))
+
     def _study_show(self) -> None:
-        """Подсказки текущей реплики на оверлей: подчёркнутые места и строка «часть · значение»."""
+        """Подсказки текущей реплики на оверлей: значения у слов (или строкой над окном диалога) и линии."""
         sh = self._study
         views: list[HintView] = []
         self._study_keys = []
@@ -2488,7 +2531,92 @@ class App(QObject):
                 rects = underline_rects(h.text, sh.words, sh.rects, h.words)
                 views.append(HintView(rects, h.text, h.meaning, h.kind, h.key in sh.revealed, self._study_progress(h)))
                 self._study_keys.append(h.key)
-        self.overlay.show_hints(views)
+        self.overlay.show_hints(views, sh.rects if sh is not None else ())
+        if views and any(v.kind == "new" for v in views):
+            self._study_tip()
+
+    def _study_tip(self) -> None:
+        """Первые запуски: как сказать программе «знаю» и «не понял» (иначе об этом негде узнать)."""
+        if self._study_tipped or self.settings.study_tips >= STUDY_TIPS:
+            return
+        self._study_tipped = True
+        self.settings.study_tips += 1
+        self.settings.save()
+        self.overlay.toast("Знаешь слово: задержи курсор на его значении. Не понял слово без подсказки: наведи на него", 6000)
+
+    def _study_know(self, sh: Shown, index: int) -> None:
+        """Курсор продержали на видимом значении: «знаю». Подсказки к этому месту больше нет, порог выше."""
+        if not 0 <= index < len(self._study_keys):
+            return
+        key = self._study_keys[index]
+        h = next((h for h in sh.hints if h.key == key), None)
+        if h is None or h.kind == "saved":
+            return
+        try:
+            self.store.study_put([self.study.mark_known(key, h.meaning, now=time.time())])
+        except Exception:
+            log.exception("учёба: «знаю» не записалось")
+        sh.marked.add(key)
+        sh.extra = [e for e in sh.extra if e.key != key]
+        self._study_merge(sh)
+        self._study_rank_move(h.text, knew=True)
+        self.overlay.set_hold(None)
+        self._study_show()
+        self.overlay.toast(f"Знаю: {h.text}. Больше не подсказываю", 2200)
+
+    def _study_word_ask(self, sh: Shown, wi: int) -> None:
+        """Курсор задержался на слове без подсказки: «не понял». Значение спрашиваем у модели, слово с этого
+        момента учится, а порог опускается: слова такой частоты надо подсказывать сразу."""
+        if not 0 <= wi < len(sh.words) or wi in sh.asked_words or len(sh.asked_words) >= STUDY_ASKS:
+            return
+        word = clean_token(sh.words[wi])
+        key = item_key(word)
+        if len(word) < 2 or not key or any(wi in h.words for h in sh.hints):
+            return
+        tr = self._gloss_translator()
+        if tr is None:
+            return
+        sh.asked_words.add(wi)
+        sh.marked.discard(key)
+        sh.extra.append(Hint((wi,), word, key, "new", STUDY_PENDING, True))
+        self._study_merge(sh)
+        self._study_show()
+        self._study_rank_move(word, knew=False)
+        coro = tr.hints(
+            sh.text,
+            game=sh.title,
+            translation=sh.translation or None,
+            level=self._study_level_name(),
+            room=1,
+            explain=(word,),
+            source_lang=self.settings.source_lang,
+            target_lang=self.settings.target_lang,
+        )
+        fut = self.bg.submit(coro)
+        fut.add_done_callback(lambda f: self.bridge.call.emit(lambda: self._study_word_got(sh, wi, key, f)))
+
+    def _study_word_got(self, sh: Shown, wi: int, key: str, fut: concurrent.futures.Future) -> None:
+        sh.extra = [h for h in sh.extra if not (h.key == key and h.meaning == STUDY_PENDING)]
+        self._study_merge(sh)  # без заглушки: дальше смотрим, не задето ли новое место настоящими подсказками
+        try:
+            items, usage = fut.result()
+            self.own_usage.add("hints", usage, self.settings.model)
+        except Exception as exc:
+            log.warning("учёба: значение слова не пришло: %s", exc)
+            items = []
+        # модель могла объяснить слово вместе с выражением вокруг («talk» -> «talk her out of it»): берём как есть
+        got = next(((t, m) for t, m in items if m and wi in (locate(t, sh.words) or (wi,))), None)
+        if got is not None:
+            text, meaning = got
+            idx = locate(text, sh.words) or (wi,)
+            if any(set(idx).intersection(h.words) for h in sh.hints):
+                idx, text = (wi,), clean_token(sh.words[wi])  # выражение задело уже подсказанное: оставляем одно слово
+            sh.extra.append(Hint(idx, text.strip(), item_key(text) or key, "new", meaning, True))
+        else:
+            sh.asked_words.discard(wi)
+        self._study_merge(sh)
+        if sh is self._study:
+            self._study_show()
 
     def _study_progress(self, h: Hint) -> float:
         """Насколько место близко к «знаю» (для кольца на подсказке): встречи со значением, потом «?»
@@ -2884,6 +3012,7 @@ class App(QObject):
         focus = self._game_in_focus()
         alt = focus and winapi.key_down(self.settings.peek[0])
         over = False
+        hold: tuple[int | None, float] = (None, 0.0)  # на каком значении держат курсор и какая часть пути до «знаю»
         d = self.display
         if focus and d is not None and d.w > 0 and d.h > 0:
             x, y = winapi.cursor_pos()
@@ -2894,12 +3023,40 @@ class App(QObject):
             if self._study_moved and 0 <= nx <= 1 and 0 <= ny <= 1:
                 # курсор, который просто стоит на тексте с прошлой реплики (в игре кликают мышью), ничего не открывает
                 i, hit = self.overlay.hover(nx, ny)
+                views = self.overlay.hints
+                closed = not self.overlay.study_open
                 target = ("strip", None) if hit else ("hint", i) if i is not None else None
+                know = word = None
+                if closed and not hit:
+                    li = self.overlay.label_at(nx, ny)
+                    if (
+                        li is not None
+                        and li < len(views)
+                        and li < len(self._study_keys)
+                        and views[li].kind != "saved"
+                        and views[li].value() not in ("?", STUDY_PENDING)
+                        and self._study_keys[li] not in sh.revealed  # только что открытый «?» не «знаю»
+                        and not any(e.key == self._study_keys[li] for e in sh.extra)  # и слово, которое сам спросил
+                    ):
+                        know = li
+                        target = ("know", li)
+                    elif i is None:
+                        word = self.overlay.word_at(nx, ny)
+                        if word is not None:
+                            target = ("word", word)
                 if target != self._study_hover[0]:
                     self._study_hover = (target, now)
-                dwell = target is not None and now - self._study_hover[1] >= STUDY_HOVER_S
+                held = now - self._study_hover[1]
+                dwell = target is not None and held >= STUDY_HOVER_S
                 over = hit and (self.overlay.study_open or dwell)  # открытый перевод держится, пока курсор на нём
-                views = self.overlay.hints
+                if know is not None and held >= STUDY_KNOW_S:
+                    self._study_hover = (None, now)
+                    self._study_know(sh, know)
+                    return
+                if know is not None:
+                    hold = (know, (held - STUDY_HOVER_S) / (STUDY_KNOW_S - STUDY_HOVER_S))
+                if word is not None and held >= STUDY_ASK_S:
+                    self._study_word_ask(sh, word)
                 if (
                     dwell
                     and i is not None
@@ -2910,6 +3067,7 @@ class App(QObject):
                 ):
                     sh.revealed.add(self._study_keys[i])
                     self._study_show()
+        self.overlay.set_hold(*hold)
         opened = self.overlay.study_open
         if alt or over:
             self._study_close_at = 0.0

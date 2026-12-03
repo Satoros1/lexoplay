@@ -97,7 +97,8 @@ STUDY_RULES = (
 # Подсказки к реплике: свой маленький запрос без раздумий, параллельно переводу. Перевод с раздумьями идёт
 # секунды, а подсказки нужны сразу, как только реплика на экране (перевод в учёбе всё равно спрятан).
 HINTS_PROMPT = """The player reads the video game "{game}" in {source} and is learning the language at the level given in <study>. They read the line in the original first.
-Pick the parts of the line such a learner most likely won't understand, the most important first, no more than the max given, and reply with one line only: "## part = meaning; part = meaning". {study_rules} If nothing in the line is hard, reply just "##". Never use the em dash character."""
+The goal is that the learner understands the whole line from your hints alone, without opening the translation, so no part they don't know may be left without a hint.
+Pick the parts of the line such a learner most likely won't understand, the most important first, no more than the max given, and reply with one line only: "## part = meaning; part = meaning". The "explain" attribute of <study> lists words of the line this learner does not know: cover every one of them first, on its own or inside the expression it belongs to, unless it is a name; then add the expressions and other words they won't understand. {study_rules} If nothing in the line is hard, reply just "##". Never use the em dash character."""
 
 # Образцы хорошего перевода: маленькой модели они дают больше, чем любые правила.
 EXAMPLES = {
@@ -304,9 +305,12 @@ def build_user(req: TranslateRequest) -> str:
     return "\n".join(parts)
 
 
-def study_tag(level: str, room: int, known: tuple[str, ...] | list[str]) -> str:
+def study_tag(
+    level: str, room: int, known: tuple[str, ...] | list[str], explain: tuple[str, ...] | list[str] = ()
+) -> str:
     body = ("known: " + "; ".join(_attr(k) for k in known)) if known else ""
-    return f'<study level="{_attr(level)}" max="{max(1, room)}">{body}</study>'
+    ask = f' explain="{"; ".join(_attr(w) for w in explain)}"' if explain else ""
+    return f'<study level="{_attr(level)}" max="{max(1, room)}"{ask}>{body}</study>'
 
 
 _GLOSS_LINE = re.compile(r"(?m)^[ \t]*##[^\n]*(?:\n|$)")
@@ -918,6 +922,7 @@ class AnthropicTranslator:
         level: str = "B1",
         room: int = 3,
         known: tuple[str, ...] | list[str] = (),
+        explain: tuple[str, ...] | list[str] = (),
         source_lang: str = "en",
         target_lang: str = "ru",
         on_items: Callable[[list[tuple[str, str]]], None] | None = None,
@@ -928,7 +933,7 @@ class AnthropicTranslator:
         user = [_line(speaker, text)]
         if translation:
             user.append(f"<translation>{translation}</translation>")
-        user.append(study_tag(level, room, tuple(known)))
+        user.append(study_tag(level, room, tuple(known), tuple(explain)))
         params: dict = {
             "model": self._model,
             "max_tokens": HINTS_MAX_TOKENS,

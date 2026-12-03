@@ -19,6 +19,7 @@ from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter, QPaintEvent, Q
 from PySide6.QtWidgets import QWidget
 
 from lexoplay.geometry import Rect, denormalize, font_px_for, game_text_damp, place_strip
+from lexoplay.inline import place_labels, rows_of, text_lines
 from lexoplay.recall import RecallChip
 from lexoplay.ui.theme import ACCENT, FONT_FAMILY, KNOWN, STRIP_BG, TEXT, TEXT_MUTED, corner
 
@@ -78,6 +79,15 @@ class _ChipBox:
     kind: str = "saved"  # saved: жёлтая (твоё слово) | new, test: бирюзовая (учёба)
     index: int = -1  # учёба: номер подсказки
     progress: float = -1.0  # учёба: насколько место близко к «знаю» (0..1), кольцо перед словом; -1 без кольца
+
+
+@dataclass(frozen=True, slots=True)
+class _Label:
+    """Учёба: значение (или «?») прямо у места в тексте игры."""
+
+    index: int  # номер подсказки
+    rect: QRectF
+    text: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +207,10 @@ class Overlay(QWidget):
         self._page_timer.timeout.connect(self._page_tick)
         # учёба: подсказки к трудным местам, перевод спрятан, пока не держат Alt и не наводят на плашку
         self._hints: tuple[HintView, ...] = ()
+        self._line_words: tuple[Rect, ...] = ()  # учёба: все слова реплики в долях окна игры (строки текста, наведение)
+        self.hints_inline = True  # значения прямо у слов, если там есть место; иначе строкой над окном диалога
+        self._hold: tuple[int, float] | None = None  # курсор держат на значении: (подсказка, доля пути до «знаю»)
+        self._inline_memo: tuple[object, tuple[QFont, tuple[_Label, ...]] | None] | None = None
         self.study_hide = False
         self.peek_name = "Alt"  # клавиша «держать, чтобы увидеть» (настройка peek_key)
         self._study_open = False
@@ -286,6 +300,7 @@ class Overlay(QWidget):
             self._fade_to(0.0, FADE_OUT_MS)
         self._text, self._busy, self._original, self._recall = None, False, None, ()
         self._hints, self._study_open = (), False  # подсказки принадлежат реплике
+        self._line_words, self._hold = (), None
         self._dots_timer.stop()
         self._refresh()
 
@@ -294,11 +309,78 @@ class Overlay(QWidget):
     def hints(self) -> tuple[HintView, ...]:
         return self._hints
 
-    def show_hints(self, hints: Sequence[HintView]) -> None:
-        hints = tuple(hints)
-        if hints != self._hints:
-            self._hints = hints
+    def show_hints(self, hints: Sequence[HintView], words: Sequence[Rect] = ()) -> None:
+        """hints: трудные места реплики; words: все её слова (по ним видно, есть ли у слов место для значений)."""
+        hints, words = tuple(hints), tuple(words)
+        if hints != self._hints or words != self._line_words:
+            self._hints, self._line_words = hints, words
+            if self._hold is not None and self._hold[0] >= len(hints):
+                self._hold = None
             self._refresh()
+
+    def set_hold(self, index: int | None, part: float = 0.0) -> None:
+        """Курсор держат на значении: полоска на нём растёт, на конце место отмечается «знаю»."""
+        hold = None if index is None else (index, max(0.0, min(1.0, part)))
+        if hold != self._hold:
+            self._hold = hold
+            self.update()
+
+    @property
+    def inline(self) -> bool:
+        """Значения сейчас стоят у слов (а не строкой над окном диалога)."""
+        return self._inline() is not None
+
+    def _inline(self) -> tuple[QFont, tuple[_Label, ...]] | None:
+        """Подписи у слов в тексте игры (inline.place_labels) или None: места нет, подсказки идут строкой."""
+        if not (self.hints_inline and self._hints and self._line_words) or self._page:
+            return None
+        w, h = float(self.width()), float(self.height())
+        values = tuple(hv.value(self._study_open) for hv in self._hints)
+        key = (self._hints, self._line_words, w, h, values, self.font_family, self.font_scale)
+        if self._inline_memo is not None and self._inline_memo[0] == key:
+            return self._inline_memo[1]
+        bounds = Rect(0, 0, w, h)
+        lines = text_lines([denormalize(r, bounds) for r in self._line_words])
+        spans = [rows_of([denormalize(r, bounds) for r in hv.words]) for hv in self._hints]
+        px = font_px_for(h, 19.0, self.font_scale)
+        font = QFont(self.font_family or FONT_FAMILY)
+        font.setWeight(QFont.Weight.DemiBold)
+
+        def measure(size: float) -> list[float]:
+            font.setPixelSize(max(1, round(size)))
+            fm = QFontMetricsF(font)
+            return [fm.horizontalAdvance(v) + size * 0.7 for v in values]
+
+        got = place_labels(lines, spans, measure, min_px=max(10.5, px * 0.62), max_px=px * 0.9, left=4.0, right=w - 4.0)
+        out: tuple[QFont, tuple[_Label, ...]] | None = None
+        if got is not None:
+            font.setPixelSize(max(1, round(got[0])))
+            out = (font, tuple(_Label(s.index, QRectF(s.x, s.y, s.w, s.h), values[s.index]) for s in got[1]))
+        self._inline_memo = (key, out)
+        return out
+
+    def label_at(self, nx: float, ny: float) -> int | None:
+        """Учёба: на значении какой подсказки курсор (у слова или в строке над окном диалога)."""
+        if not self.strip_visible or not self._hints:
+            return None
+        x, y = nx * self.width(), ny * self.height()
+        got = self._inline()
+        if got is not None:
+            return next((lb.index for lb in got[1] if lb.rect.adjusted(-3, -3, 3, 3).contains(x, y)), None)
+        row = self._strip_geometry(self._shown())[5]
+        if row is None:
+            return None
+        return next((c.index for c in row.chips if c.index >= 0 and c.rect.adjusted(-2, -2, 2, 2).contains(x, y)), None)
+
+    def word_at(self, nx: float, ny: float) -> int | None:
+        """Учёба: на каком слове реплики курсор (номер среди слов из show_hints)."""
+        w, h = float(self.width()), float(self.height())
+        x, y = nx * w, ny * h
+        for i, r in enumerate(self._line_words):
+            rr = denormalize(r, Rect(0, 0, w, h))
+            if rr.w > 0 and QRectF(rr.x - 2, rr.y - 3, rr.w + 4, rr.h + 6).contains(x, y):
+                return i
+        return None
 
     def set_study_open(self, on: bool) -> None:
         """Учёба: перевод виден (держат Alt или курсор на плашке) или снова спрятан."""
@@ -328,6 +410,9 @@ class Overlay(QWidget):
         index: int | None = None
         if row is not None:
             index = next((c.index for c in row.chips if c.index >= 0 and c.rect.adjusted(-2, -2, 2, 2).contains(x, y)), None)
+        inline = self._inline()
+        if index is None and inline is not None:
+            index = next((lb.index for lb in inline[1] if lb.rect.adjusted(-3, -3, 3, 3).contains(x, y)), None)
         if index is None:
             for i, hint in enumerate(self._hints):
                 for r in hint.words:
@@ -558,9 +643,8 @@ class Overlay(QWidget):
         return Rect(box.x(), box.y(), box.width(), box.height())
 
     def _shown(self) -> _Strip:
-        return _Strip(
-            self._region, self._text, self._original, self._recall, self.study_hide and not self._study_open, self._hints
-        )
+        hints = () if self._inline() is not None else self._hints  # значения стоят у слов: в плашке только клавиша
+        return _Strip(self._region, self._text, self._original, self._recall, self.study_hide and not self._study_open, hints)
 
     def toast(self, text: str, ms: int = 2400) -> None:
         self._toast = text
@@ -841,6 +925,7 @@ class Overlay(QWidget):
             self._paint_page(p)
         if self._hints and not self._muted and not self._page:
             self._paint_underlines(p)
+            self._paint_labels(p)
         strip = self._shown() if self.strip_visible else self._ghost
         if strip is not None and self._alpha > 0.0 and not self._muted:
             p.setOpacity(max(0.0, min(1.0, self._alpha)))
@@ -867,6 +952,7 @@ class Overlay(QWidget):
         if strip.hidden:
             if recall is not None:
                 self._paint_recall(p, recall)
+                self._paint_hold(p, recall)
             if strip.text is None:
                 self._paint_dots(p, text_rect, font, center=True)
             else:
@@ -948,10 +1034,13 @@ class Overlay(QWidget):
         концы скруглены: линия выглядит частью текста, а не наклейкой поверх."""
         w, h = float(self.width()), float(self.height())
         all_open = self._study_open
+        inline = self._inline() is not None
         segs: list[tuple[float, float, float, float, QColor, bool]] = []  # x1, x2, низ, высота, цвет, сплошная
         for hint in self._hints:
             color = QColor(KNOWN) if hint.kind == "saved" else QColor(ACCENT)
             shown = hint.value(all_open) != "?"
+            if inline and shown and len(hint.words) == 1:
+                continue  # значение стоит прямо над словом: линия под ним уже лишняя
             # выражение подчёркнуто одной линией в каждой строке, а не словами по отдельности
             rows: list[list[Rect]] = []
             for r in sorted((denormalize(r, Rect(0, 0, w, h)) for r in hint.words), key=lambda r: (r.y, r.x)):
@@ -978,8 +1067,8 @@ class Overlay(QWidget):
         for line in lines:
             line.sort(key=lambda s: s[0])
             rh = sorted(s[3] for s in line)[len(line) // 2]
-            thick = max(2.0, min(5.0, rh * 0.075))
-            y = max(s[2] for s in line) + max(2.0, rh * 0.09) + thick / 2
+            thick = max(1.6, min(3.5, rh * 0.055)) if inline else max(2.0, min(5.0, rh * 0.075))
+            y = max(s[2] for s in line) + (max(1.5, rh * 0.05) if inline else max(2.0, rh * 0.09)) + thick / 2
             gap = max(4.0, rh * 0.22)  # соседние места: видно, что это два места, а не одно
             for k, (x1, x2, _b, _h, color, shown) in enumerate(line):
                 if k > 0 and x1 - line[k - 1][1] < gap:
@@ -1006,6 +1095,46 @@ class Overlay(QWidget):
                     continue
                 p.setPen(pen)
                 p.drawLine(QPointF(x1, y), QPointF(x2, y))
+
+    def _paint_hold(self, p: QPainter, row: _RecallRow) -> None:
+        """Строка подсказок: полоска на той, на которой держат курсор (см. set_hold)."""
+        if self._hold is None or self._hold[1] <= 0:
+            return
+        c = next((c for c in row.chips if c.index == self._hold[0]), None)
+        if c is None:
+            return
+        bar = max(2.0, c.rect.height() * 0.1)
+        inset = c.rect.height() * 0.3
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(TEXT))
+        p.drawRect(QRectF(c.rect.x() + inset, c.rect.bottom() - bar - 1, (c.rect.width() - 2 * inset) * self._hold[1], bar))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _paint_labels(self, p: QPainter) -> None:
+        """Учёба: значения прямо у мест в тексте игры. Бирюзовые: учёба, жёлтые: твоё слово; «?»: вспомни сам."""
+        got = self._inline()
+        if got is None:
+            return
+        font, labels = got
+        p.setFont(font)
+        for lb in labels:
+            hint = self._hints[lb.index]
+            color = QColor(KNOWN) if hint.kind == "saved" else QColor(ACCENT)
+            bg = QColor(STRIP_BG)
+            bg.setAlphaF(0.9)
+            radius = lb.rect.height() * 0.3
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(bg)
+            p.drawRoundedRect(lb.rect, radius, radius)
+            if self._hold is not None and self._hold[0] == lb.index and self._hold[1] > 0:
+                bar = max(2.0, lb.rect.height() * 0.13)
+                p.setClipRect(lb.rect)
+                p.setBrush(QColor(TEXT))
+                p.drawRect(QRectF(lb.rect.x(), lb.rect.bottom() - bar, lb.rect.width() * self._hold[1], bar))
+                p.setClipping(False)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(color)
+            p.drawText(lb.rect, int(Qt.AlignmentFlag.AlignCenter), lb.text)
 
     def _paint_dots(self, p: QPainter, text_rect: QRectF, font: QFont, *, center: bool = False) -> None:
         """Идёт перевод: три точки, яркая бежит слева направо. center: точки посередине места

@@ -114,7 +114,8 @@ CREATE TABLE IF NOT EXISTS study_words (
     seen INTEGER NOT NULL DEFAULT 0,
     passes INTEGER NOT NULL DEFAULT 0,
     meaning TEXT NOT NULL DEFAULT '',
-    updated_at REAL NOT NULL DEFAULT 0
+    updated_at REAL NOT NULL DEFAULT 0,
+    fails INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS encounters (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -282,6 +283,7 @@ class StudyWord:
     passes: int = 0  # сколько раз «?» не открывал
     meaning: str = ""  # последнее значение от модели: для реплик из кеша
     updated_at: float = 0.0
+    fails: int = 0  # сколько раз открывал «?»: со второго раза слово уходит в карточки
 
 
 def fold(s: str | None) -> str:
@@ -333,6 +335,9 @@ class Store:
             self._db.execute("ALTER TABLE words ADD COLUMN novel INTEGER NOT NULL DEFAULT 0")
         if "simple" not in word_cols:  # до 0.6.61: без простого синонима
             self._db.execute("ALTER TABLE words ADD COLUMN simple TEXT NOT NULL DEFAULT ''")
+        study_cols = {r[1] for r in self._db.execute("PRAGMA table_info(study_words)").fetchall()}
+        if "fails" not in study_cols:  # до 0.6.66: не считали, сколько раз открыт «?»
+            self._db.execute("ALTER TABLE study_words ADD COLUMN fails INTEGER NOT NULL DEFAULT 0")
         self._db.execute("CREATE INDEX IF NOT EXISTS words_exe_time ON words (exe, created_at)")
         vocab_cols = {r[1] for r in self._db.execute("PRAGMA table_info(vocab)").fetchall()}
         if "translation" not in vocab_cols:  # до 0.6.27: слова Lexo без перевода
@@ -1033,8 +1038,8 @@ class Store:
     # ------------------------------------------------------------------ учёба
     def study_words(self) -> list[StudyWord]:
         with self._lock:
-            rows = self._db.execute("SELECT key, state, seen, passes, meaning, updated_at FROM study_words").fetchall()
-        return [StudyWord(r[0], r[1], int(r[2]), int(r[3]), r[4] or "", float(r[5])) for r in rows]
+            rows = self._db.execute("SELECT key, state, seen, passes, meaning, updated_at, fails FROM study_words").fetchall()
+        return [StudyWord(r[0], r[1], int(r[2]), int(r[3]), r[4] or "", float(r[5]), int(r[6])) for r in rows]
 
     _MET_COLS = "exe, session_id, key, word, meaning, kind, result, sentence, translation, at"
 
@@ -1068,10 +1073,10 @@ class Store:
             return
         with self._lock:
             self._db.executemany(
-                "INSERT INTO study_words (key, state, seen, passes, meaning, updated_at) VALUES (?, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET state = excluded.state, seen = excluded.seen, "
-                "passes = excluded.passes, meaning = excluded.meaning, updated_at = excluded.updated_at",
-                [(w.key, w.state, w.seen, w.passes, w.meaning, w.updated_at) for w in words],
+                "INSERT INTO study_words (key, state, seen, passes, meaning, updated_at, fails) VALUES (?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET state = excluded.state, seen = excluded.seen, passes = excluded.passes, "
+                "meaning = excluded.meaning, updated_at = excluded.updated_at, fails = excluded.fails",
+                [(w.key, w.state, w.seen, w.passes, w.meaning, w.updated_at, w.fails) for w in words],
             )
             self._db.commit()
 

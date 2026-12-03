@@ -1,17 +1,23 @@
-"""Учёба: реплику читаешь по-английски сам, перевод спрятан под Alt, а над окном диалога строка
-подсказок к тому, что мешает понять эту реплику на твоём уровне.
+"""Учёба: реплику читаешь по-английски сам, перевод спрятан под Alt, а у трудных мест реплики стоят
+значения: прямо над словом в тексте игры (или строкой над окном диалога, если между строк нет места).
 
-Что подсказывать, решает модель, которая переводит, в том же запросе: до трёх мест реплики, которые
-игрок уровня B1 скорее всего не поймёт, со значением именно здесь. Чаще всего это не редкое слово, а
-выражение из знакомых слов: «the way things are» (при нынешнем положении дел), «don't have the mind to»
-(не настроены). Подсказка к одному «mind» там не помогла бы.
+Цель: понять реплику по одним подсказкам. Текст понятен, когда знакомо 95-98% слов, то есть в реплике
+не должно остаться ни одного незнакомого места без подсказки. Поэтому подсказок до MAX_HINTS, и берутся они
+из двух источников:
 
-Каждое место (слово или выражение) проходит путь:
+- слова реже личного порога игрока (rank_from: место в списке частоты; unknown_words): модель обязана
+  объяснить каждое. Порог начинается с уровня (LEVEL_RANK) и двигается за игроком: навёл на слово без
+  подсказки (не понял) ниже, отметил подсказку «знаю» выше (moved_rank);
+- выражения из знакомых слов: «the way things are» (при нынешнем положении дел), «don't have the mind to»
+  (не настроены). Их находит модель: подсказка к одному «mind» там не помогла бы.
 
-- новое: в строке подсказок видно значение, в тексте игры оно подчёркнуто; так первые SEEN_TO_TEST встреч;
+Каждое место (слово или выражение) проходит путь «показали, вспомни сам, показали снова»: так слова
+запоминаются лучше, чем когда значение видно всегда.
+
+- новое: значение видно, первые SEEN_TO_TEST встреч;
 - потом вместо значения «?»: вспомни сам. Не вспомнил, наведи курсор на «?» или на подчёркнутое
-  место: значение откроется, слово ещё BACK_SEEN встречи будет со значением и (по желанию) уйдёт в
-  карточки, раз оно никак не запоминается;
+  место: значение откроется, слово ещё BACK_SEEN встречи будет со значением. Открыл «?» FAILS_TO_CARD раз:
+  в игре оно не запоминается и (по желанию) уходит в карточки;
 - «?» не открывал PASSES_TO_KNOWN раз и перевод реплики не подглядывал: знаешь, подсказки больше нет.
   Второй раз считается не раньше чем через PASS_GAP_S после первого: дважды подряд в одной сцене
   ещё не память (повторение с перерывом запоминается заметно лучше, чем подряд).
@@ -29,22 +35,28 @@ from typing import Literal
 
 from lexoplay.dedupe import normalize_text
 from lexoplay.geometry import Rect
-from lexoplay.rarity import _ranks, bases, norm
+from lexoplay.rarity import _junk, _ranks, bases, norm, rank
 from lexoplay.recall import _TOKEN, RecallIndex, tokens
 from lexoplay.store import StudyWord
 from lexoplay.words import clean
 
 LEVEL_NAMES: dict[str, str] = {"a2": "A2", "b1": "B1", "b2": "B2"}
 DEFAULT_LEVEL = "b1"
-MAX_HINTS = 4  # подсказок на реплику всего: больше уже мешает читать
-MAX_FROM_MODEL = 3  # новых мест от модели
-MAX_LEARNING = 2  # своих, что сейчас учатся (значение или «?»)
+MAX_HINTS = 6  # подсказок на реплику всего: без подсказки не должно остаться незнакомого, но больше уже каша
+MAX_FROM_MODEL = 6  # новых мест от модели
+MAX_LEARNING = 4  # своих, что сейчас учатся (значение или «?»)
 MAX_SAVED = 2  # сохранённых слов под жёлтым «?»
-SEEN_TO_TEST = 4
+SEEN_TO_TEST = 1  # значение видно один раз, со второй встречи «?»
 PASSES_TO_KNOWN = 2
 PASS_GAP_S = 600  # между «вспомнил» и «вспомнил ещё раз» должен быть перерыв
-BACK_SEEN = 2
+BACK_SEEN = 1
+FAILS_TO_CARD = 2  # открыл «?» во второй раз: в игре слово не запоминается, пусть повторится в карточках
+# личный порог: слова реже этого места в списке частоты игроку такого уровня обычно незнакомы
+LEVEL_RANK: dict[str, int] = {"a2": 2000, "b1": 3500, "b2": 7000}
+RANK_MIN, RANK_MAX = 1200, 12000
+RANK_DOWN, RANK_UP = 0.3, 0.15  # «не понял» двигает порог сильнее, чем «знаю»: лишняя подсказка дешевле непонятой реплики
 MIN_SHOW_S = 1.5
+PENDING = "…"  # значение слова, на которое навёл, ещё в пути: такое место не учитываем
 MATCH_RATIO = 0.8  # место от модели и слова OCR: насколько похожи (OCR бывает с ошибками)
 
 Kind = Literal["new", "test", "saved"]
@@ -69,6 +81,7 @@ class StudyPlan:
     hints: tuple[Hint, ...] = ()
     known: tuple[str, ...] = ()  # места реплики, которые ты знаешь или уже учишь: модель их не берёт
     room: int = MAX_FROM_MODEL  # сколько новых мест можно от модели
+    explain: tuple[str, ...] = ()  # слова реже личного порога: их модель объясняет обязательно
 
 
 @dataclass(slots=True)
@@ -84,9 +97,14 @@ class Shown:
     room: int = MAX_FROM_MODEL
     known: tuple[str, ...] = ()  # что модели не подсказывать (StudyPlan.known)
     base: list[Hint] = field(default_factory=list)  # свои подсказки (StudyPlan.hints): к ним добавляются от модели
+    model: list[Hint] = field(default_factory=list)  # от модели (к словам на экране)
+    extra: list[Hint] = field(default_factory=list)  # слова без подсказки, на которые игрок навёл сам
     asked: bool = False  # подсказки модели пришли целиком (может быть, ни одной)
     pending: bool = False  # запрос подсказок в пути
     revealed: set[str] = field(default_factory=set)  # ключи открытых наведением «?»
+    explain: tuple[str, ...] = ()  # слова реже личного порога (StudyPlan.explain)
+    asked_words: set[int] = field(default_factory=set)  # слова без подсказки, на которые навёл: «не понял»
+    marked: set[str] = field(default_factory=set)  # ключи, отмеченные «знаю» на этой реплике
     peeked: bool = False  # подглядывал перевод реплики
     title: str = ""
     session_id: str = ""
@@ -268,10 +286,12 @@ def plan(
     learning: RecallIndex | None = None,
     state: Callable[[str], StudyWord | None] = lambda _k: None,
     saved: RecallIndex | None = None,
+    rank_from: int = 0,
 ) -> StudyPlan:
     """Свои подсказки к реплике (слова OCR по порядку) до запроса к модели.
 
-    learning: места из учёбы (StudyBook.index), state: что о них известно, saved: сохранённые слова."""
+    learning: места из учёбы (StudyBook.index), state: что о них известно, saved: сохранённые слова,
+    rank_from: личный порог частоты (0: слова по частоте не отбираем, решает одна модель)."""
     hints: list[Hint] = []
     known: list[str] = []
     used: set[int] = set()
@@ -301,7 +321,70 @@ def plan(
             hints.append(Hint(idx, label, e.key, "saved", e.translation))  # type: ignore[attr-defined]
     learning_n = sum(1 for h in hints if h.kind != "saved")
     room = max(1, min(MAX_FROM_MODEL, MAX_HINTS - learning_n))
-    return StudyPlan(tuple(sorted(hints, key=lambda h: h.words[:1])), tuple(dict.fromkeys(known)), room)
+    explain = unknown_words(words, rank_from, state=state, taken=used, limit=room) if rank_from > 0 else []
+    return StudyPlan(tuple(sorted(hints, key=lambda h: h.words[:1])), tuple(dict.fromkeys(known)), room, tuple(explain))
+
+
+_SENTENCE_END = (".", "!", "?", "…", ":")
+
+
+def unknown_words(
+    words: Sequence[str],
+    rank_from: int,
+    *,
+    state: Callable[[str], StudyWord | None] = lambda _k: None,
+    taken: Iterable[int] = (),
+    limit: int = MAX_FROM_MODEL,
+) -> list[str]:
+    """Слова реплики, которых игрок скорее всего не знает: реже его порога, не имена и не выученные.
+
+    Самые редкие первыми отбираются, отдаются по порядку реплики. Слово с заглавной не в начале предложения
+    считаем именем; незнакомое списку слово с заглавной тоже (в начале реплики имя стоит часто)."""
+    taken = set(taken)
+    found: list[tuple[int, int, str]] = []  # (редкость, место в реплике, слово)
+    keys: set[str] = set()
+    start = True
+    for i, token in enumerate(words):
+        raw = clean(token)
+        named = raw[:1].isupper() and not start
+        start = token.rstrip("\"'”»)").endswith(_SENTENCE_END)
+        w = norm(token)
+        if i in taken or named or len(w) < 3 or "'" in w or "-" in w or _junk(w):
+            continue
+        r = rank(w)
+        if r is None:
+            if raw[:1].isupper() or len(w) < 4:
+                continue
+        elif r < rank_from:
+            continue
+        key = lemma(w)
+        st = state(key)
+        if key in keys or (st is not None and st.state in ("known", "skip")):
+            continue
+        keys.add(key)
+        found.append((r if r is not None else 10**9, i, raw))
+    top = sorted(found, key=lambda f: -f[0])[: max(0, limit)]
+    return [raw for _r, _i, raw in sorted(top, key=lambda f: f[1])]
+
+
+def level_rank(level: str) -> int:
+    return LEVEL_RANK.get(level, LEVEL_RANK[DEFAULT_LEVEL])
+
+
+def moved_rank(rank_from: int, word: str, *, knew: bool) -> int:
+    """Личный порог после отметки игрока. knew=False: навёл на слово без подсказки, а оно чаще порога,
+    значит порог завышен. knew=True: отметил «знаю» слово реже порога, значит занижен. Выражения и слова
+    вне списка частоты порог не двигают."""
+    if " " in word.strip():
+        return rank_from
+    r = rank(word)
+    if r is None:
+        return rank_from
+    if not knew and RANK_MIN <= r < rank_from:  # навёл на самое простое слово: случайность или вопрос о смысле, а не уровень
+        rank_from = round(rank_from - (rank_from - r) * RANK_DOWN)
+    elif knew and r > rank_from:
+        rank_from = round(rank_from + (min(r, RANK_MAX) - rank_from) * RANK_UP)
+    return max(RANK_MIN, min(RANK_MAX, rank_from))
 
 
 def model_hints(
@@ -374,21 +457,25 @@ class StudyBook:
     def commit(self, shown: Shown, *, shown_s: float, now: float) -> tuple[list[StudyWord], int, bool, list[Hint]]:
         """Реплика ушла с экрана: обновить места.
 
-        (изменённые для базы, сколько стало «знаю», засчитана ли реплика, забытые: открывал их «?»)."""
+        (изменённые для базы, сколько стало «знаю», засчитана ли реплика, забытые не в первый раз: в карточки)."""
         norm_text = normalize_text(shown.text)
         counted = shown_s >= MIN_SHOW_S and norm_text != self._last
         changed: dict[str, StudyWord] = {}
         learned = 0
         forgotten: list[Hint] = []
         for h in shown.hints:
-            if h.kind == "saved":
+            if h.kind == "saved" or h.meaning == PENDING:
                 continue
             existing = self.words.get(h.key)
             w = existing if existing is not None else StudyWord(h.key)
-            before = (w.state, w.seen, w.passes, w.meaning)
+            before = (w.state, w.seen, w.passes, w.meaning, w.fails)
+            if h.key in shown.marked:
+                continue  # отметил «знаю» на этой реплике: уже записано (mark_known)
             if h.kind == "test" and h.key in shown.revealed:
-                w.state, w.seen, w.passes = "new", SEEN_TO_TEST - BACK_SEEN, 0  # не вспомнил: ещё пару раз со значением
-                forgotten.append(h)
+                w.state, w.seen, w.passes = "new", SEEN_TO_TEST - BACK_SEEN, 0  # не вспомнил: ещё раз со значением
+                w.fails += 1
+                if w.fails >= FAILS_TO_CARD:
+                    forgotten.append(h)
             elif h.meaning:
                 w.meaning = h.meaning if h.model or not w.meaning else w.meaning
                 if counted and h.kind == "new":
@@ -402,7 +489,7 @@ class StudyBook:
                     if w.passes >= PASSES_TO_KNOWN:
                         w.state = "known"
                         learned += 1
-            if existing is None or (w.state, w.seen, w.passes, w.meaning) != before:
+            if existing is None or (w.state, w.seen, w.passes, w.meaning, w.fails) != before:
                 w.updated_at = now
                 self.words[h.key] = w
                 changed[h.key] = w
@@ -411,6 +498,15 @@ class StudyBook:
         if counted:
             self._last = norm_text
         return list(changed.values()), learned, counted, forgotten
+
+    def mark_known(self, key: str, meaning: str, *, now: float) -> StudyWord:
+        """Игрок сам отметил «знаю»: подсказки к этому месту больше нет. Возвращает запись для базы."""
+        w = self.words.get(key) or StudyWord(key)
+        w.state, w.updated_at = "known", now
+        w.meaning = meaning or w.meaning
+        self.words[key] = w
+        self.version += 1
+        return w
 
     def quiz(self, key: str, correct: bool, *, now: float) -> StudyWord | None:
         """Ответ в «Минуте после игры». Ошибся: слово ещё пару раз покажется со значением, как после
@@ -439,7 +535,7 @@ def outcomes(shown: Shown, counted: bool) -> list[tuple[Hint, str]]:
     Пролистанная реплика (не counted) даёт только forgot: открыл значит читал."""
     out: list[tuple[Hint, str]] = []
     for h in shown.hints:
-        if not h.meaning:
+        if not h.meaning or h.meaning == PENDING:
             continue
         if h.kind in ("test", "saved"):
             if h.key in shown.revealed:

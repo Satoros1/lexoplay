@@ -155,6 +155,23 @@ def word_rects(word: str) -> tuple[int, int, int, int]:
     raise KeyError(word)
 
 
+def all_word_rects() -> list[tuple[int, int, int, int]]:
+    """Все слова сцены диалога по порядку: по ним оверлей видит строки текста и место для значений у слов."""
+    from PIL import Image, ImageDraw
+
+    d = ImageDraw.Draw(Image.new("RGB", (W, H)))
+    f = _font(30)
+    out = []
+    for (x, y), line in DIALOG_LINES:
+        at = 0
+        for token in line.split():
+            at = line.index(token, at)
+            box = d.textbbox((x + d.textlength(line[:at], font=f), y), token, font=f)
+            out.append((int(box[0]), int(box[1]), int(box[2] - box[0]), int(box[3] - box[1])))
+            at += len(token)
+    return out
+
+
 def compose(scene, widget, path: Path) -> None:  # type: ignore[no-untyped-def]
     """Виджет LexoPlay (прозрачное окно) поверх сцены."""
     from PIL import Image
@@ -207,7 +224,7 @@ def main(out: Path) -> int:
     compose(scene, ov, out / "translate.png")
     ov.hide_strip()
 
-    # 1б. учёба: перевод спрятан (Alt), над окном диалога подсказки к трудным местам, твоё слово под «?»
+    # 1б. учёба: перевод спрятан (Alt), у трудных мест значения прямо над словами, твоё слово под жёлтым «?»
     def hint(words: list[str], text: str, meaning: str, kind: str) -> HintView:
         rects = []
         for word in words:
@@ -222,7 +239,8 @@ def main(out: Path) -> int:
             hint(["reluctant", "to"], "reluctant to", "не хотела, неохотно", "new"),
             hint(["eerie"], "eerie", "жуткий", "saved"),
             hint(["after", "dark"], "after dark", "после темноты", "test"),
-        ]
+        ],
+        [Rect(x / W, y / H, w / W, h / H) for x, y, w, h in all_word_rects()],
     )
     pump(app)
     compose(scene, ov, out / "study.png")
