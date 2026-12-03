@@ -351,7 +351,7 @@ class Overlay(QWidget):
             fm = QFontMetricsF(font)
             return [fm.horizontalAdvance(v) + size * 0.7 for v in values]
 
-        got = place_labels(lines, spans, measure, min_px=max(10.5, px * 0.62), max_px=px * 0.9, left=4.0, right=w - 4.0)
+        got = place_labels(lines, spans, measure, min_px=max(11.0, px * 0.62), max_px=px * 1.1, left=4.0, right=w - 4.0)
         out: tuple[QFont, tuple[_Label, ...]] | None = None
         if got is not None:
             font.setPixelSize(max(1, round(got[0])))

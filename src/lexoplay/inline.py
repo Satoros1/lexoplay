@@ -8,7 +8,8 @@
 - под строкой: под последней строкой место есть всегда, под остальными в зазоре до следующей (её буквы
   прикрывать нельзя совсем).
 
-Размер подписи один на всю реплику, от самого тесного места. Если он выходит мельче читаемого или подписи
+Размер подписи один на всю реплику: половина высоты текста игры (не мельче читаемого и не крупнее своего
+предела), а где тесно, от самого тесного места. Если он выходит мельче читаемого или подписи
 не помещаются рядом со своими словами, place_labels возвращает None: тогда подсказки идут строкой над окном
 диалога, как раньше. Реплики в одну и две строки помещаются всегда.
 """
@@ -23,7 +24,8 @@ from lexoplay.geometry import Rect
 
 LABEL_H = 1.24  # высота подписи в кеглях
 DESCENDERS = 0.18  # какую долю высоты строки выше можно прикрыть (хвостики букв)
-SIZE_OF_LINE = 0.62  # подпись не крупнее этой доли строки текста: она подпись, а не второй текст
+SIZE_OF_LINE = 0.5  # подпись вдвое мельче текста игры: читается, но остаётся подписью
+MAX_OF_LINE = 0.7  # на мелком тексте подпись держится читаемого размера, но не крупнее этой доли строки
 INF = 1e9
 
 Row = tuple[float, float, float]  # отрезок места в одной строке текста: x1, x2, середина по высоте
@@ -89,14 +91,14 @@ def place_labels(
 
     above = [INF] + [lines[k][0] - lines[k - 1][1] + line_h * DESCENDERS for k in range(1, n)]
     below = [lines[k + 1][0] - lines[k][1] for k in range(n - 1)] + [INF]
-    size = min(max_px, line_h * SIZE_OF_LINE)
+    size = min(max(line_h * SIZE_OF_LINE, min_px), max_px, line_h * MAX_OF_LINE)
     where: list[tuple[int, int]] = []
     for rows in spans:
         ka, kb = line_of(rows[0][2]), line_of(rows[-1][2])
         where.append((ka, kb))
         size = min(size, max(above[ka], below[kb]) / LABEL_H)
     size = float(int(size))
-    if size < min_px:
+    if size < int(min_px):
         return None
     lh = size * LABEL_H
     widths = list(measure(size))

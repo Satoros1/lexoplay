@@ -43,7 +43,10 @@ def test_roomy_text_gets_labels_above_words_in_the_gap():
 def test_tight_text_uses_free_space_above_first_and_below_last_line():
     words = _words(34, lines=2)  # зазор 4: между строк подписи нет места
     size, slots = _place(words, [[1], [4]])
-    assert size == 17  # размер не ужимается: место снаружи текста есть, подпись своего обычного размера
+    assert size == 15  # размер не ужимается: место снаружи текста есть, подпись в половину текста игры
+    assert _place(_words(34, lines=2, h=18.0), [[1], [4]])[0] == 11  # мелкий текст: подпись держится читаемой
+    assert _place(_words(20, lines=2, h=14.0), [[1], [4]]) is None  # совсем мелкий: читаемая была бы почти с текст
+    assert _place(_words(60, lines=2, h=50.0), [[1], [4]])[0] == 17  # крупный текст: не больше своего предела
     assert [s.below for s in slots] == [False, True]
     assert slots[0].y + slots[0].h <= words[1].y and slots[1].y >= words[4].bottom
     # три строки вплотную и подсказка в средней: ставить некуда, подсказки пойдут строкой
